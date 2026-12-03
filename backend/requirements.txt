@@ -1,0 +1,15 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+basic-pitch==0.4.0
+pretty_midi==0.2.10
+pydantic==2.10.4
+
+pytest==8.3.4
+
+
+# Добавляем для BPM:
+librosa==0.10.1
+scipy==1.11.4
+numpy==1.26.3
+soundfile==0.12.1
