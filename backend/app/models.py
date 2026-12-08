@@ -3,9 +3,9 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Literal, Optional, List, Dict, Any
 
-TuningName = Literal["standard", "drop_d", "half_step_down"]
-PositionStyle = Literal["near", "low_frets", "high_frets"]
-TranscriptionMode = Literal["lead", "raw", "low_riff_power_chords", "clean"]  # <-- clean ДОБАВЛЕН
+TuningName = Literal["standard", "drop_d", "half_step_down", "full_step_down", "drop_c"]
+PositionStyle = Literal["near", "low_frets", "high_frets", "one_string"]
+TranscriptionMode = Literal["lead", "raw", "low_riff_power_chords", "clean"]
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,7 @@ class TabNote:
         )
 
 
-# ============ BPM КЛАССЫ ============
+# ============ BPM ============
 
 @dataclass
 class BpmInfo:
@@ -60,6 +60,7 @@ class BpmInfo:
     peaks: List[float] = field(default_factory=list)
     tempo_curve: List[float] = field(default_factory=list)
     detected_automatically: bool = False
+    offset: float = 0.0  # сдвиг BPM-сетки (сек)
 
     @property
     def has_bpm(self) -> bool:
@@ -79,5 +80,6 @@ class BpmInfo:
             "peaks": self.peaks[:50],
             "tempo_curve": self.tempo_curve[:20],
             "detected_automatically": self.detected_automatically,
-            "beat_interval": self.beat_interval
+            "offset": self.offset,
+            "beat_interval": self.beat_interval,
         }

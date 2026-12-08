@@ -5,172 +5,113 @@ Uses librosa for onset detection and autocorrelation.
 
 import numpy as np
 import librosa
-from typing import Dict, Optional, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import logging
 
 logger = logging.getLogger(__name__)
+
+# Замените в bpm.py ТОЛЬКО функцию detect_bpm этим кодом (остальные функции файла не трогайте).
+# Вверху bpm.py должно быть: import numpy as np, import librosa, import logging,
+# from typing import Any, Dict, List, Optional, Tuple
+
+def _fold_bpm(bpm: float, lo: float, hi: float) -> float:
+    """Приводит темп к диапазону [lo, hi] умножением/делением на 2."""
+    while bpm < lo:
+        bpm *= 2
+    while bpm > hi:
+        bpm /= 2
+    return bpm
 
 
 def detect_bpm(
         audio_path: str,
         min_bpm: int = 60,
         max_bpm: int = 200,
-        hop_length: int = 512
-) -> Dict[str, Optional[any]]:
+        hop_length: int = 512,
+        target_sr: int = 22050,
+) -> Dict[str, Any]:
     """
-    Определяет BPM аудиофайла.
+    Определяет BPM через beat tracking librosa.
 
-    Args:
-        audio_path: путь к аудиофайлу (WAV, MP3, etc)
-        min_bpm: минимальный BPM для поиска
-        max_bpm: максимальный BPM для поиска
-        hop_length: размер шага для анализа (меньше = точнее, но медленнее)
-
-    Returns:
-        {
-            "bpm": 120.5,                    # определённый BPM
-            "confidence": 85.3,              # уверенность 0-100%
-            "peaks": [0.5, 1.0, 1.5, ...],  # времена ударов в секундах
-            "message": "BPM определён",      # текстовое сообщение
-            "tempo_curve": [120, 121, ...]   # если BPM меняется (опционально)
-        }
+    Возвращает:
+        bpm        - темп (в диапазоне min_bpm..max_bpm)
+        confidence - эвристика 0-100 (насколько сильна периодичность на этом темпе)
+        peaks      - времена долей (сек)
+        offset     - сдвиг сетки: время первой доли внутри одного периода (сек)
+        tempo_curve- локальные темпы по окнам из 8 долей
+        message    - текст для интерфейса
     """
     try:
-        logger.info(f"Загрузка аудио: {audio_path}")
+        # Для темпа хватает 22 кГц: быстрее в 2 раза и точность не страдает
+        y, sr = librosa.load(audio_path, sr=target_sr, mono=True)
 
-        # 1. Загружаем аудио
-        y, sr = librosa.load(audio_path, sr=None, mono=True)
+        if len(y) < sr * 1.5:
+            return {"bpm": None, "confidence": 0, "peaks": [], "offset": 0.0,
+                    "tempo_curve": [], "message": "Аудио слишком короткое (минимум 1.5 секунды)"}
 
-        if len(y) < sr * 1.5:  # меньше 1.5 секунд
-            return {
-                "bpm": None,
-                "confidence": 0,
-                "peaks": [],
-                "message": "Аудио слишком короткое (минимум 1.5 секунды)"
-            }
+        onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop_length)
+        if onset_env.max() <= 0:
+            return {"bpm": None, "confidence": 0, "peaks": [], "offset": 0.0,
+                    "tempo_curve": [], "message": "Не удалось найти ритмическую структуру"}
 
-        logger.info(f"Аудио загружено: {len(y) / sr:.2f} сек, {sr} Гц")
-
-        # 2. Определяем силу атаки (onset strength)
-        onset_env = librosa.onset.onset_strength(
-            y=y,
-            sr=sr,
-            hop_length=hop_length,
-            aggregate=np.median
+        # start_bpm=120 задаёт мягкое предпочтение «разумным» темпам и снижает путаницу x2 / x0.5
+        tempo, beat_frames = librosa.beat.beat_track(
+            onset_envelope=onset_env, sr=sr, hop_length=hop_length, start_bpm=120.0, tightness=100
         )
+        tempo = float(np.atleast_1d(tempo)[0])
+        beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop_length)
 
-        # 3. Автокорреляция для поиска периода
-        autocorr = np.correlate(onset_env, onset_env, mode='full')
-        autocorr = autocorr[len(autocorr) // 2:]
+        bpm = _fold_bpm(tempo, min_bpm, max_bpm)
 
-        # 4. Ищем пики в диапазоне BPM
-        bpm_range = np.arange(min_bpm, max_bpm + 0.5, 0.5)
-        scores = []
+        # Уточняем темп по реальным интервалам между долями, если они согласуются с оценкой
+        if len(beat_times) >= 5:
+            # Среднее по всей длине (n-1 интервалов / полный отрезок): ошибка квантования
+            # кадров (~23 мс) усредняется, в отличие от медианы отдельных интервалов.
+            refined = 60.0 * (len(beat_times) - 1) / float(beat_times[-1] - beat_times[0])
+            if abs(_fold_bpm(refined, min_bpm, max_bpm) - bpm) / bpm < 0.05:
+                bpm = _fold_bpm(refined, min_bpm, max_bpm)
 
-        for bpm in bpm_range:
-            # Период в семплах (hop_length уже учтён)
-            period_samples = sr * 60 / bpm / hop_length
-            if period_samples < len(autocorr):
-                score = autocorr[int(period_samples)]
-                scores.append(score)
-            else:
-                scores.append(0)
+        if not (bpm > 0):
+            return {"bpm": None, "confidence": 0, "peaks": [], "offset": 0.0,
+                    "tempo_curve": [], "message": "Не удалось определить темп"}
 
-        # 5. Находим BPM с максимальной корреляцией
-        if max(scores) == 0:
-            return {
-                "bpm": None,
-                "confidence": 0,
-                "peaks": [],
-                "message": "Не удалось найти ритмическую структуру"
-            }
-
-        best_idx = np.argmax(scores)
-        bpm = bpm_range[best_idx]
-
-        # 6. Вычисляем уверенность
-        max_score = max(scores)
-        mean_score = np.mean(scores)
-        std_score = np.std(scores)
-
-        # Чем больше разница между пиком и средним, тем выше уверенность
-        if std_score > 0:
-            confidence = min(100, ((max_score - mean_score) / (std_score + 0.01)) * 25)
+        # Уверенность: нормированная автокорреляция огибающей на периоде доли
+        ac = librosa.autocorrelate(onset_env)
+        lag = int(round(sr * 60.0 / bpm / hop_length))
+        if ac[0] > 0 and 2 < lag < len(ac) - 2:
+            strength = float(ac[lag - 2: lag + 3].max() / ac[0])
+            confidence = round(min(100.0, strength * 150.0), 1)  # эвристика, не вероятность
         else:
-            confidence = 50
+            confidence = 0.0
 
-        # 7. Находим точные моменты ударов
-        peaks = librosa.onset.onset_detect(
-            y=y,
-            sr=sr,
-            hop_length=hop_length,
-            units='time',
-            backtrack=True,
-            pre_max=3,
-            post_max=3,
-            pre_avg=3,
-            post_avg=3,
-            delta=0.07,
-            wait=3
-        )
+        interval = 60.0 / bpm
+        offset = float(beat_times[0] % interval) if len(beat_times) else 0.0
 
-        # 8. Фильтруем слишком близкие пики (минимальный интервал 50 мс)
-        if len(peaks) > 0:
-            filtered_peaks = [peaks[0]]
-            for p in peaks[1:]:
-                if p - filtered_peaks[-1] > 0.05:
-                    filtered_peaks.append(p)
-            peaks = np.array(filtered_peaks)
+        # Локальные темпы: окна по 8 интервалов
+        tempo_curve: List[float] = []
+        if len(beat_times) >= 9:
+            diffs = np.diff(beat_times)
+            for i in range(0, len(diffs) - 7, 8):
+                tempo_curve.append(round(_fold_bpm(60.0 / float(np.median(diffs[i:i + 8])), min_bpm, max_bpm), 1))
+        if not tempo_curve:
+            tempo_curve = [round(bpm, 1)]
 
-        # 9. Дополнительная проверка: вычисляем BPM из пиков
-        if len(peaks) >= 4:
-            # Берём первые 20 пиков для стабильности
-            peak_count = min(20, len(peaks))
-            intervals = []
-            for i in range(1, peak_count):
-                interval = peaks[i] - peaks[i - 1]
-                if 0.15 < interval < 2.0:  # между 30 и 400 BPM
-                    intervals.append(60.0 / interval)
-
-            if intervals:
-                # Нормализуем к диапазону 60-180 (умножаем/делим на 2)
-                normalized = []
-                for b in intervals:
-                    while b < 60:
-                        b *= 2
-                    while b > 180:
-                        b /= 2
-                    normalized.append(b)
-
-                # Медианное значение
-                bpm_from_peaks = np.median(normalized)
-
-                # Если сильно отличается, берём среднее
-                if abs(bpm - bpm_from_peaks) > 15:
-                    bpm = (bpm + bpm_from_peaks) / 2
-
-        # 10. Округляем до 1 знака
         bpm = round(float(bpm), 1)
-        confidence = round(float(confidence), 1)
-
-        logger.info(f"BPM определён: {bpm} (уверенность {confidence}%)")
+        logger.info(f"BPM определён: {bpm} (уверенность {confidence}%), смещение сетки {offset:.3f}с")
 
         return {
             "bpm": bpm,
             "confidence": confidence,
-            "peaks": peaks.tolist() if len(peaks) > 0 else [],
+            "peaks": [round(float(t), 3) for t in beat_times],
+            "offset": round(offset, 3),
             "message": f"BPM: {bpm} (уверенность {confidence}%)",
-            "tempo_curve": [bpm]  # пока просто один темп
+            "tempo_curve": tempo_curve,
         }
 
     except Exception as e:
         logger.error(f"Ошибка определения BPM: {str(e)}", exc_info=True)
-        return {
-            "bpm": None,
-            "confidence": 0,
-            "peaks": [],
-            "message": f"Ошибка: {str(e)}"
-        }
+        return {"bpm": None, "confidence": 0, "peaks": [], "offset": 0.0,
+                "tempo_curve": [], "message": "Ошибка определения BPM"}
 
 
 def detect_bpm_simple(

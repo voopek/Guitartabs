@@ -1,7 +1,7 @@
-import React, { useMemo, useState, useRef, useEffect } from 'react';
-import WaveSurfer from 'wavesurfer.js';
+import React, { useMemo, useState, useEffect } from 'react';
 
 import TabEditor, { TUNING_MAP } from './TabEditor.jsx';
+import StemPanel from './StemPanel.jsx';
 import { useTabPersistence } from './useTabPersistence.js';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
@@ -21,6 +21,24 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
+  // ============ ДОПОЛНИТЕЛЬНЫЕ НАСТРОЙКИ РАСПОЗНАВАНИЯ ============
+  const [onsetThreshold, setOnsetThreshold] = useState(0.5);
+  const [frameThreshold, setFrameThreshold] = useState(0.3);
+  // basic_pitch - аккорды и арпеджио; pyin - одна мелодия / рифф (точнее для одиночных нот)
+  const [engine, setEngine] = useState('basic_pitch');
+  const [minNote, setMinNote] = useState(0.08);
+  // onset - ноты по щипкам (рекомендуется); pitch - по смене высоты (прежний способ)
+  const [segmentation, setSegmentation] = useState('onset');
+  // подстройка строя записи, срез гула, нормализация громкости перед распознаванием
+  const [preprocess, setPreprocess] = useState(true);
+  // длинные ноты делить на повторные удары по сетке темпа (для риффов восьмыми)
+  const [splitToGrid, setSplitToGrid] = useState(false);
+
+  // ============ BPM ============
+  // bpmOverride - темп, исправленный вручную (кнопки ÷2 / ×2). null = берём найденный.
+  const [bpmOverride, setBpmOverride] = useState(null);
+  const [useBpmGrid, setUseBpmGrid] = useState(false);
+
   // ============ СОСТОЯНИЯ РЕДАКТОРА ============
   const [editMode, setEditMode] = useState(false);
   const [editedNotes, setEditedNotes] = useState(null);
@@ -28,113 +46,26 @@ function App() {
   const { saveDraft, loadDraft } = useTabPersistence();
 
   // ============ СОСТОЯНИЯ ДЛЯ STEM SEPARATION ============
+  // Само разделение и плеер живут в StemPanel; здесь только то, что нужно для распознавания
   const [useSeparation, setUseSeparation] = useState(false);
+  const [separationModel, setSeparationModel] = useState('htdemucs');
+  const [separationQuality, setSeparationQuality] = useState('fast');
   const [selectedStem, setSelectedStem] = useState('guitar');
-  const [stemsData, setStemsData] = useState(null);
-  const [isSeparating, setIsSeparating] = useState(false);
-  const [playingStem, setPlayingStem] = useState(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(1);
-  const [playbackRate, setPlaybackRate] = useState(1);
-  const [isPlayerReady, setIsPlayerReady] = useState(false);
-
-  // Refs для WaveSurfer
-  const containerRef = useRef(null);
-  const wavesurferRef = useRef(null);
-  const audioUrlRef = useRef(null);
+  const [stemJob, setStemJob] = useState(null); // id готового задания разделения на сервере
 
   const canSubmit = useMemo(() => file && !loading, [file, loading]);
 
-  // ============ ИНИЦИАЛИЗАЦИЯ WAVESURFER ============
-  useEffect(() => {
-    const initWaveSurfer = () => {
-      if (!containerRef.current) {
-        console.log('Контейнер еще не готов');
-        return false;
-      }
+  // ============ BPM: ПРОИЗВОДНЫЕ ЗНАЧЕНИЯ ============
+  const detectedBpm = result?.bpm?.bpm ?? null;
+  const effectiveBpm = bpmOverride ?? detectedBpm;
 
-      if (wavesurferRef.current) {
-        console.log('WaveSurfer уже инициализирован');
-        return true;
-      }
-
-      try {
-        console.log('Создаем WaveSurfer...');
-
-        wavesurferRef.current = WaveSurfer.create({
-          container: containerRef.current,
-          waveColor: '#4a7aa7',
-          progressColor: '#2d7d46',
-          cursorColor: '#c62828',
-          barWidth: 2,
-          barGap: 1,
-          barRadius: 3,
-          cursorWidth: 2,
-          height: 80,
-          normalize: true,
-          responsive: true,
-          fillParent: true,
-        });
-
-        wavesurferRef.current.on('ready', () => {
-          console.log('WaveSurfer готов');
-          setIsPlayerReady(true);
-          setDuration(wavesurferRef.current.getDuration());
-        });
-
-        wavesurferRef.current.on('audioprocess', () => {
-          setCurrentTime(wavesurferRef.current.getCurrentTime());
-        });
-
-        wavesurferRef.current.on('play', () => setIsPlaying(true));
-        wavesurferRef.current.on('pause', () => setIsPlaying(false));
-        wavesurferRef.current.on('finish', () => {
-          setIsPlaying(false);
-          setPlayingStem(null);
-        });
-        wavesurferRef.current.on('error', (err) => {
-          console.error('WaveSurfer error:', err);
-          setError('Ошибка воспроизведения');
-          setIsPlayerReady(false);
-        });
-
-        console.log('WaveSurfer инициализирован успешно');
-        return true;
-      } catch (err) {
-        console.error('Ошибка инициализации WaveSurfer:', err);
-        setError('Ошибка инициализации плеера');
-        return false;
-      }
-    };
-
-    const initResult = initWaveSurfer();
-
-    if (!initResult) {
-      const timer = setTimeout(() => {
-        console.log('Повторная попытка инициализации...');
-        initWaveSurfer();
-      }, 500);
-      return () => clearTimeout(timer);
-    }
-
-    return () => {
-      if (wavesurferRef.current) {
-        try {
-          wavesurferRef.current.destroy();
-        } catch (e) {
-          console.error('Ошибка при уничтожении WaveSurfer:', e);
-        }
-        wavesurferRef.current = null;
-        setIsPlayerReady(false);
-      }
-      if (audioUrlRef.current) {
-        URL.revokeObjectURL(audioUrlRef.current);
-        audioUrlRef.current = null;
-      }
-    };
-  }, []);
+  // Сдвиг сетки зависит от темпа: берём время первой найденной доли
+  // и считаем его остаток внутри периода текущего темпа.
+  function gridOffset(bpm) {
+    if (!bpm) return 0;
+    const firstBeat = result?.bpm?.peaks?.[0] ?? result?.bpm?.offset ?? 0;
+    return firstBeat % (60 / bpm);
+  }
 
   // ============ ЗАГРУЗКА ЧЕРНОВИКА ИЗ LOCALSTORAGE ============
   useEffect(() => {
@@ -153,206 +84,11 @@ function App() {
         source_file: result.source_file,
         tuning: result.tuning,
         mode: result.mode,
-        bpm: result.bpm?.bpm,
+        bpm: effectiveBpm,
         notes: editedNotes,
       });
     }
-  }, [editedNotes, result, saveDraft]);
-
-  // ============ ФУНКЦИЯ ДЛЯ ЗАГРУЗКИ АУДИО В ПЛЕЕР ============
-  function loadAudioToPlayer(audioDataHex, stemName) {
-    if (!audioDataHex) {
-      setError('Нет данных для воспроизведения');
-      return;
-    }
-
-    if (!wavesurferRef.current) {
-      console.error('WaveSurfer не инициализирован');
-      try {
-        if (containerRef.current) {
-          wavesurferRef.current = WaveSurfer.create({
-            container: containerRef.current,
-            waveColor: '#4a7aa7',
-            progressColor: '#2d7d46',
-            cursorColor: '#c62828',
-            barWidth: 2,
-            barGap: 1,
-            barRadius: 3,
-            cursorWidth: 2,
-            height: 80,
-            normalize: true,
-            responsive: true,
-            fillParent: true,
-          });
-          setIsPlayerReady(true);
-        } else {
-          setError('Плеер еще не готов, попробуйте позже');
-          return;
-        }
-      } catch (err) {
-        setError('Ошибка инициализации плеера');
-        return;
-      }
-    }
-
-    try {
-      if (wavesurferRef.current.isPlaying()) {
-        wavesurferRef.current.stop();
-      }
-
-      const bytes = new Uint8Array(
-        audioDataHex.match(/.{1,2}/g).map(byte => parseInt(byte, 16))
-      );
-      const blob = new Blob([bytes.buffer], { type: 'audio/wav' });
-      const url = URL.createObjectURL(blob);
-
-      if (audioUrlRef.current) {
-        URL.revokeObjectURL(audioUrlRef.current);
-      }
-      audioUrlRef.current = url;
-
-      wavesurferRef.current.load(url);
-      setPlayingStem(stemName);
-      setCurrentTime(0);
-      setIsPlaying(false);
-    } catch (err) {
-      console.error('Load error:', err);
-      setError(`Ошибка загрузки: ${err.message}`);
-    }
-  }
-
-  // ============ УПРАВЛЕНИЕ ВОСПРОИЗВЕДЕНИЕМ ============
-  function togglePlay() {
-    if (!wavesurferRef.current) {
-      setError('Плеер не готов');
-      return;
-    }
-    try {
-      if (wavesurferRef.current.isPlaying()) {
-        wavesurferRef.current.pause();
-      } else {
-        wavesurferRef.current.play();
-      }
-    } catch (err) {
-      console.error('Play error:', err);
-      setError(`Ошибка воспроизведения: ${err.message}`);
-    }
-  }
-
-  function stopPlay() {
-    if (wavesurferRef.current) {
-      try {
-        wavesurferRef.current.stop();
-      } catch (e) {
-        console.error('Stop error:', e);
-      }
-    }
-    setPlayingStem(null);
-    setIsPlaying(false);
-    setCurrentTime(0);
-  }
-
-  function handleVolumeChange(e) {
-    const val = parseFloat(e.target.value);
-    setVolume(val);
-    if (wavesurferRef.current) {
-      try {
-        wavesurferRef.current.setVolume(val);
-      } catch (err) {
-        console.error('Volume error:', err);
-      }
-    }
-  }
-
-  function handleRateChange(e) {
-    const val = parseFloat(e.target.value);
-    setPlaybackRate(val);
-    if (wavesurferRef.current) {
-      try {
-        wavesurferRef.current.setPlaybackRate(val);
-      } catch (err) {
-        console.error('Rate error:', err);
-      }
-    }
-  }
-
-  function formatTime(time) {
-    if (!time || isNaN(time)) return '0:00';
-    const minutes = Math.floor(time / 60);
-    const seconds = Math.floor(time % 60);
-    return `${minutes}:${seconds.toString().padStart(2, '0')}`;
-  }
-
-  // ============ ФУНКЦИЯ ДЛЯ РАЗДЕЛЕНИЯ ============
-  async function separateStems() {
-    if (!file) {
-      setError('Сначала выберите файл');
-      return;
-    }
-
-    setIsSeparating(true);
-    setError('');
-    setStemsData(null);
-
-    const form = new FormData();
-    form.append('file', file);
-    form.append('model', 'htdemucs');
-
-    try {
-      const response = await fetch(`${API_URL}/api/separate`, {
-        method: 'POST',
-        body: form,
-      });
-
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.detail || 'Ошибка разделения');
-      }
-
-      setStemsData(data.stems);
-
-      if (data.stems) {
-        let firstStem = null;
-        if (data.stems.guitar && data.stems.guitar.available) {
-          firstStem = 'guitar';
-          setSelectedStem('guitar');
-        } else {
-          const available = Object.keys(data.stems).find(
-            key => data.stems[key].available
-          );
-          if (available) {
-            firstStem = available;
-            setSelectedStem(available);
-          }
-        }
-
-        if (firstStem && data.stems[firstStem]) {
-          const waitForPlayer = () => {
-            if (wavesurferRef.current) {
-              loadAudioToPlayer(data.stems[firstStem].data, firstStem);
-            } else {
-              setTimeout(waitForPlayer, 100);
-            }
-          };
-          waitForPlayer();
-        }
-      }
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setIsSeparating(false);
-    }
-  }
-
-  // ============ ЗАГРУЗКА ВЫБРАННОЙ ДОРОЖКИ ============
-  function loadSelectedStem(stemName) {
-    if (!stemsData || !stemsData[stemName] || !stemsData[stemName].available) {
-      setError(`Дорожка "${stemName}" не найдена`);
-      return;
-    }
-    setSelectedStem(stemName);
-    loadAudioToPlayer(stemsData[stemName].data, stemName);
-  }
+  }, [editedNotes, result, effectiveBpm, saveDraft]);
 
   // ============ ОСНОВНАЯ ФУНКЦИЯ ТРАНСКРИПЦИИ ============
   async function submit(e) {
@@ -362,29 +98,19 @@ function App() {
     setLoading(true);
     setError('');
     setResult(null);
-    // Сбрасываем состояние редактора при новой транскрипции
+    // Сбрасываем состояние редактора и темпа при новой транскрипции
     setEditMode(false);
     setEditedNotes(null);
     setSavedTabId(null);
+    setBpmOverride(null);
+    setUseBpmGrid(false);
 
     const form = new FormData();
 
-    if (useSeparation && stemsData) {
-      if (stemsData[selectedStem] && stemsData[selectedStem].available) {
-        const stemHex = stemsData[selectedStem].data;
-        const bytes = new Uint8Array(
-          stemHex.match(/.{1,2}/g).map(byte => parseInt(byte, 16))
-        );
-        const stemFile = new File([bytes.buffer], `stem_${selectedStem}.wav`, {
-          type: 'audio/wav',
-        });
-        form.append('file', stemFile);
-        form.append('stem_used', selectedStem);
-      } else {
-        setError(`Дорожка "${selectedStem}" не найдена`);
-        setLoading(false);
-        return;
-      }
+    // Если дорожка уже выделена, отправляем только id задания: файл не грузится повторно,
+    // разделение заново не запускается. Иначе сервер сам разделит (с кешем) или возьмёт файл целиком.
+    if (useSeparation && stemJob) {
+      form.append('stem_job', stemJob);
     } else {
       form.append('file', file);
     }
@@ -393,8 +119,17 @@ function App() {
     form.append('style', style);
     form.append('mode', mode);
     form.append('max_fret', String(maxFret));
-    form.append('use_stem_separation', String(useSeparation));
+    form.append('use_stem_separation', String(useSeparation && !stemJob));
     form.append('selected_stem', selectedStem);
+    form.append('separation_model', separationModel);
+    form.append('separation_quality', separationQuality);
+    form.append('onset_threshold', String(onsetThreshold));
+    form.append('frame_threshold', String(frameThreshold));
+    form.append('engine', engine);
+    form.append('min_note', String(minNote));
+    form.append('segmentation', segmentation);
+    form.append('preprocess', String(preprocess));
+    form.append('split_to_grid', String(splitToGrid));
 
     try {
       const response = await fetch(`${API_URL}/api/transcribe`, {
@@ -426,13 +161,62 @@ function App() {
     URL.revokeObjectURL(url);
   }
 
+  // ============ ПЕРЕРИСОВКА ТАБА ПРИ СМЕНЕ ТЕМПА / СЕТКИ ============
+  async function rerenderAscii(bpm, grid) {
+    if (!result) return;
+    setError('');
+    try {
+      const res = await fetch(`${API_URL}/api/tabs/render`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notes: editedNotes || result.notes,
+          tuning: result.tuning,
+          bpm,
+          use_bpm_grid: grid,
+          offset: gridOffset(bpm),
+          // для риффов раньше использовался шаг 0.125; undefined в JSON просто пропадает
+          step: result.mode === 'low_riff_power_chords' ? 0.125 : undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Ошибка рендера');
+      setResult(prev => ({ ...prev, ascii_tab: data.ascii_tab }));
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  function changeBpm(newBpm) {
+    const value = Math.round(Math.min(400, Math.max(30, newBpm)) * 10) / 10;
+    setBpmOverride(value);
+    if (useBpmGrid) rerenderAscii(value, true);
+  }
+
+  function resetBpm() {
+    setBpmOverride(null);
+    if (useBpmGrid) rerenderAscii(detectedBpm, true);
+  }
+
+  function toggleBpmGrid(checked) {
+    setUseBpmGrid(checked);
+    rerenderAscii(effectiveBpm, checked);
+  }
+
   // ============ СОХРАНЕНИЕ ОТРЕДАКТИРОВАННЫХ ТАБОВ ============
   async function handleSaveTabs(notes, bpm, step) {
     // 1. Пересобираем ASCII на бэке
     const renderRes = await fetch(`${API_URL}/api/tabs/render`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ notes, step }),
+      body: JSON.stringify({
+        notes,
+        step,
+        tuning: result.tuning,
+        bpm: effectiveBpm,
+        use_bpm_grid: useBpmGrid,
+        offset: gridOffset(effectiveBpm),
+      }),
     });
     if (!renderRes.ok) {
       const err = await renderRes.json().catch(() => ({}));
@@ -452,6 +236,8 @@ function App() {
         max_fret: result.max_fret,
         bpm,
         step,
+        use_bpm_grid: useBpmGrid,
+        offset: gridOffset(effectiveBpm),
         notes,
       }),
     });
@@ -480,135 +266,6 @@ function App() {
     window.location.href = `${API_URL}/api/download-midi/${data.midi_id}`;
   }
 
-  // ============ КОМПОНЕНТ ПОЛНОЦЕННОГО ПЛЕЕРА ============
-  function StemPlayer({ stems }) {
-    if (!stems) return null;
-
-    const availableStems = Object.keys(stems).filter(key => stems[key].available);
-    if (availableStems.length === 0)
-      return <p className="hint">Нет доступных дорожек</p>;
-
-    const stemLabels = {
-      guitar: '🎸 Гитара',
-      guitar_clean: '🎸 Гитара (очищенная)',
-      bass: '🎸 Бас',
-      vocals: '🎤 Вокал',
-      drums: '🥁 Ударные',
-      other: '🔊 Другие инструменты',
-    };
-
-    return (
-      <div className="stem-player-full">
-        <h4>🎧 Плеер дорожек</h4>
-
-        <div className="stem-list">
-          {availableStems.map(stemName => {
-            const stem = stems[stemName];
-            const isActive = playingStem === stemName;
-            const sizeMB = (stem.size / 1024 / 1024).toFixed(2);
-            const label =
-              stemLabels[stemName] ||
-              stemName.charAt(0).toUpperCase() + stemName.slice(1);
-
-            return (
-              <button
-                key={stemName}
-                onClick={() => loadSelectedStem(stemName)}
-                className={`stem-button ${isActive ? 'active' : ''} ${
-                  selectedStem === stemName ? 'selected' : ''
-                }`}
-              >
-                <span className="stem-label">{label}</span>
-                <span className="stem-size">{sizeMB} MB</span>
-                {isActive && <span className="stem-indicator">▶️</span>}
-                {selectedStem === stemName && !isActive && (
-                  <span className="stem-indicator">🎯</span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="player-widget">
-          <div className="waveform-container" ref={containerRef}></div>
-
-          <div className="player-controls">
-            <div className="controls-row">
-              <button
-                onClick={togglePlay}
-                className="btn-play-main"
-                disabled={!playingStem || !isPlayerReady}
-              >
-                {isPlaying ? '⏸️ Пауза' : '▶️ Воспроизвести'}
-              </button>
-
-              <button
-                onClick={stopPlay}
-                className="btn-stop"
-                disabled={!playingStem}
-              >
-                ⏹️ Стоп
-              </button>
-
-              <span className="time-display">
-                {formatTime(currentTime)} / {formatTime(duration)}
-              </span>
-            </div>
-
-            <div className="controls-row">
-              <div className="control-group">
-                <label>🔊 Громкость</label>
-                <input
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.01"
-                  value={volume}
-                  onChange={handleVolumeChange}
-                  className="slider"
-                />
-                <span className="value-display">
-                  {Math.round(volume * 100)}%
-                </span>
-              </div>
-
-              <div className="control-group">
-                <label>⚡ Скорость</label>
-                <input
-                  type="range"
-                  min="0.5"
-                  max="2"
-                  step="0.05"
-                  value={playbackRate}
-                  onChange={handleRateChange}
-                  className="slider"
-                />
-                <span className="value-display">
-                  {playbackRate.toFixed(2)}x
-                </span>
-              </div>
-            </div>
-
-            {playingStem && (
-              <div className="stem-info">
-                <span className="stem-name-display">
-                  {stemLabels[playingStem] || playingStem}
-                </span>
-                <span className="stem-status">
-                  {isPlaying ? '▶️ Воспроизведение' : '⏸️ Пауза'}
-                </span>
-              </div>
-            )}
-
-            {!isPlayerReady && (
-              <div className="player-loading">⏳ Инициализация плеера...</div>
-            )}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <main className="page">
       <section className="hero">
@@ -629,16 +286,14 @@ function App() {
             accept="audio/*,video/*,.wav,.mp3,.m4a,.flac,.ogg,.mp4,.mov,.webm"
             onChange={(e) => {
               setFile(e.target.files?.[0] || null);
-              setStemsData(null);
+              setStemJob(null);
               setResult(null);
               setError('');
               setEditMode(false);
               setEditedNotes(null);
               setSavedTabId(null);
-              stopPlay();
-              setPlayingStem(null);
-              setIsPlaying(false);
-              setCurrentTime(0);
+              setBpmOverride(null);
+              setUseBpmGrid(false);
             }}
           />
         </label>
@@ -650,6 +305,8 @@ function App() {
               <option value="standard">Standard EADGBE</option>
               <option value="drop_d">Drop D</option>
               <option value="half_step_down">Half-step down</option>
+              <option value="full_step_down">Full-step down (D standard)</option>
+              <option value="drop_c">Drop C</option>
             </select>
           </label>
 
@@ -671,6 +328,7 @@ function App() {
               <option value="near">Ближе к предыдущей ноте</option>
               <option value="low_frets">Ниже по ладам</option>
               <option value="high_frets">Выше по ладам</option>
+              <option value="one_string">Держаться одной струны (риффы)</option>
             </select>
           </label>
 
@@ -684,9 +342,108 @@ function App() {
               onChange={(e) => setMaxFret(Number(e.target.value))}
             />
           </label>
+
+          <label>
+            Движок распознавания
+            <select value={engine} onChange={(e) => setEngine(e.target.value)}>
+              <option value="basic_pitch">Basic Pitch (аккорды, арпеджио)</option>
+              <option value="pyin">pYIN (одна мелодия / рифф)</option>
+            </select>
+          </label>
         </div>
 
-        {/* ============ STEM SEPARATION UI ============ */}
+        {engine === 'pyin' && (
+          <p className="hint">
+            💡 pYIN находит одну ноту за раз: хорош для риффов и соло на чистой
+            дорожке гитары, но аккорды и арпеджио не передаст.
+          </p>
+        )}
+
+        {/* ============ ЧУВСТВИТЕЛЬНОСТЬ РАСПОЗНАВАНИЯ ============ */}
+        <details className="advanced">
+          <summary>⚙️ Чувствительность распознавания</summary>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '8px 0' }}>
+            <input
+              type="checkbox"
+              checked={preprocess}
+              onChange={(e) => setPreprocess(e.target.checked)}
+            />
+            Подготовить аудио (подстроить строй записи, убрать гул, выровнять громкость)
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '8px 0' }}>
+            <input
+              type="checkbox"
+              checked={splitToGrid}
+              onChange={(e) => setSplitToGrid(e.target.checked)}
+            />
+            Делить длинные ноты на удары по сетке темпа (для ровных риффов восьмыми)
+          </label>
+          <div className="grid">
+            {engine === 'pyin' && (
+              <label>
+                Как делить на ноты
+                <select value={segmentation} onChange={(e) => setSegmentation(e.target.value)}>
+                  <option value="onset">По щипкам (рекомендуется)</option>
+                  <option value="pitch">По смене высоты (прежний способ)</option>
+                </select>
+              </label>
+            )}
+
+            {engine === 'pyin' && (
+              <label>
+                Минимальная длина ноты: {minNote.toFixed(2)} с
+                <input
+                  type="range"
+                  min="0.03"
+                  max="0.4"
+                  step="0.01"
+                  value={minNote}
+                  onChange={(e) => setMinNote(Number(e.target.value))}
+                />
+                <small className="muted">
+                  Короче: ловит быстрые ноты, но больше шума. Длиннее: чище, но
+                  быстрые пассажи пропадают.
+                </small>
+              </label>
+            )}
+
+            {engine === 'basic_pitch' && (
+            <label>
+              Порог начала ноты: {onsetThreshold.toFixed(2)}
+              <input
+                type="range"
+                min="0.2"
+                max="0.9"
+                step="0.05"
+                value={onsetThreshold}
+                onChange={(e) => setOnsetThreshold(Number(e.target.value))}
+              />
+              <small className="muted">
+                Выше: меньше лишних нот. Ниже: ловит тихие ноты.
+              </small>
+            </label>
+            )}
+
+            {engine === 'basic_pitch' && (
+            <label>
+              Порог звучания: {frameThreshold.toFixed(2)}
+              <input
+                type="range"
+                min="0.1"
+                max="0.7"
+                step="0.05"
+                value={frameThreshold}
+                onChange={(e) => setFrameThreshold(Number(e.target.value))}
+              />
+              <small className="muted">
+                Выше: ноты короче и чище. Ниже: ноты тянутся дольше.
+              </small>
+            </label>
+            )}
+          </div>
+        </details>
+
+        {/* ============ РАЗДЕЛЕНИЕ НА ДОРОЖКИ ============ */}
         <div className="stem-separation">
           <label className="stem-checkbox">
             <input
@@ -694,39 +451,25 @@ function App() {
               checked={useSeparation}
               onChange={(e) => {
                 setUseSeparation(e.target.checked);
-                if (!e.target.checked) {
-                  setStemsData(null);
-                  stopPlay();
-                  setPlayingStem(null);
-                }
+                if (!e.target.checked) setStemJob(null);
               }}
             />
             <span>🎛️ Разделить на дорожки (убирает ударные/вокал)</span>
           </label>
 
           {useSeparation && (
-            <div className="stem-controls">
-              <button
-                type="button"
-                onClick={separateStems}
-                className="btn-separate"
-                disabled={isSeparating || !file}
-              >
-                {isSeparating ? '⏳ Разделение...' : '🔪 Разделить трек'}
-              </button>
-
-              {stemsData && <StemPlayer stems={stemsData} />}
-
-              {!stemsData && !isSeparating && file && (
-                <p className="hint">
-                  💡 Нажмите "Разделить трек" чтобы выделить инструменты
-                </p>
-              )}
-
-              {!file && !isSeparating && (
-                <p className="hint">⚠️ Сначала выберите аудио/видео файл</p>
-              )}
-            </div>
+            <StemPanel
+              key={file ? `${file.name}-${file.size}-${file.lastModified}` : 'no-file'}
+              file={file}
+              apiUrl={API_URL}
+              model={separationModel}
+              onModelChange={setSeparationModel}
+              quality={separationQuality}
+              onQualityChange={setSeparationQuality}
+              selectedStem={selectedStem}
+              onSelectStem={setSelectedStem}
+              onJobChange={(job) => setStemJob(job ? job.job_id : null)}
+            />
           )}
         </div>
 
@@ -755,6 +498,70 @@ function App() {
                 Raw MIDI: {result.raw_note_count} · после фильтров:{' '}
                 {result.processed_note_count}
               </p>
+              {result.preprocess?.applied && (
+                <p className="muted">
+                  Подготовка аудио: строй записи{' '}
+                  {result.preprocess.tuning_cents > 0 ? '+' : ''}
+                  {Math.round(result.preprocess.tuning_cents)} центов
+                  {Math.abs(result.preprocess.tuning_cents) >= 10 ? ' (скорректирован)' : ' (в норме)'}
+                  , усиление {Math.round(result.preprocess.gain_db)} дБ
+                </p>
+              )}
+
+              {/* ============ ТЕМП ============ */}
+              <div
+                className="bpm-row"
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: 8,
+                  margin: '8px 0',
+                }}
+              >
+                <strong>
+                  🥁 Темп: {effectiveBpm ? `${effectiveBpm} BPM` : 'не определён'}
+                </strong>
+
+                {result.bpm?.confidence != null && effectiveBpm && !bpmOverride && (
+                  <span className="muted">
+                    (уверенность {Math.round(result.bpm.confidence)}%)
+                  </span>
+                )}
+                {bpmOverride && (
+                  <span className="muted">
+                    (исправлено вручную, найдено: {detectedBpm})
+                  </span>
+                )}
+
+                {effectiveBpm && (
+                  <>
+                    <button type="button" onClick={() => changeBpm(effectiveBpm / 2)}>
+                      ÷2
+                    </button>
+                    <button type="button" onClick={() => changeBpm(effectiveBpm * 2)}>
+                      ×2
+                    </button>
+                    {bpmOverride && (
+                      <button type="button" onClick={resetBpm}>
+                        Сбросить
+                      </button>
+                    )}
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={useBpmGrid}
+                        onChange={(e) => toggleBpmGrid(e.target.checked)}
+                      />
+                      Сетка по BPM (такты)
+                    </label>
+                  </>
+                )}
+
+                {!effectiveBpm && result.bpm?.message && (
+                  <span className="muted">{result.bpm.message}</span>
+                )}
+              </div>
             </div>
             <div className="actions">
               {result.midi_id && (
@@ -783,7 +590,7 @@ function App() {
             <TabEditor
               initialNotes={editedNotes || result.notes}
               tuningName={result.tuning}
-              bpm={result.bpm?.bpm ?? 120}
+              bpm={effectiveBpm ?? 120}
               onSave={handleSaveTabs}
               onExportMidi={handleExportMidi}
               onNotesChange={setEditedNotes}
